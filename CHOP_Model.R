@@ -1,8 +1,10 @@
 # CHOP-INTEND sequential therapy recovery model
 #
 # Fits an asymptotic recovery model with a sequence-specific plateau and a
-# fixed rate constant, then computes 95% intervals by parametric simulation
-# from the fitted coefficient covariance matrix.
+# fixed rate constant, computes 95% intervals by parametric simulation from
+# the fitted coefficient covariance matrix, compares the model against
+# linear and quadratic baselines, and tests how much each source study
+# drives the result by leaving one study out at a time.
 #
 # Run from the repository directory. Reads CHOP_Dataset.csv.
 
@@ -284,7 +286,7 @@ p_crossing <- ggplot(grid_24, aes(
 
 print(p_crossing)
 
-ggsave("ISEF_Fig2_CHOP_TimeToPlus4_FINAL.png", p_crossing,
+ggsave("Fig_CHOP_TimeToPlus4.png", p_crossing,
        width = 16, height = 6.5, dpi = 300)
 
 
@@ -379,9 +381,114 @@ p_rmse <- ggplot(rmse_table, aes(x = Model, y = Weighted_RMSE, fill = Type)) +
 print(p_rmse)
 
 ggsave(
-  filename = "ISEF_Fig6_CHOP_ModelComparison_RMSE.png",
+  filename = "Fig_CHOP_ModelComparison_RMSE.png",
   plot     = p_rmse,
   width    = 12,
   height   = 6,
   dpi      = 300
 )
+
+
+# ---- 10. Leave-one-study-out sensitivity ------------------------------
+# Cohorts drawn from the same source study are not independent, so each
+# source study is held out in turn rather than each cohort row. The model
+# is refitted on the remaining studies using only the treatment sequences
+# that still have data, and a sequence with no remaining cohorts is
+# reported as NA rather than silently estimated from nothing.
+
+par_map <- c("Z>N" = "A_ZN", "N>R" = "A_NR", "N>Z" = "A_NZ")
+ind_map <- c("Z>N" = "I_Z_N", "N>R" = "I_N_R", "N>Z" = "I_N_Z")
+
+fit_chop_subset <- function(d, k = k_fixed) {
+
+  present <- names(par_map)[names(par_map) %in% as.character(d$Treatment_Sequence)]
+  if (length(present) == 0) return(NULL)
+
+  rhs <- paste(sprintf("%s * %s", par_map[present], ind_map[present]), collapse = " + ")
+
+  form <- as.formula(sprintf(
+    "Change_Mean ~ (%s) * (1 - exp(-%s * Followup_Time_Months))",
+    rhs, format(k, digits = 15)
+  ))
+
+  start <- as.list(setNames(rep(6, length(present)), par_map[present]))
+
+  fit <- try(
+    nlsLM(form, data = d, start = start,
+          control = nls.lm.control(maxiter = 1000)),
+    silent = TRUE
+  )
+
+  if (inherits(fit, "try-error")) NULL else fit
+}
+
+summarise_chop_fit <- function(fit, label, n_rows) {
+
+  co <- if (is.null(fit)) numeric(0) else coef(fit)
+
+  get <- function(nm) if (nm %in% names(co)) unname(co[[nm]]) else NA_real_
+
+  plateau <- c(`Z>N` = get("A_ZN"), `N>R` = get("A_NR"), `N>Z` = get("A_NZ"))
+
+  data.frame(
+    Held_out_study = label,
+    n_cohorts      = n_rows,
+    Sequence       = names(plateau),
+    Plateau_A      = as.numeric(plateau),
+    Change_at_24mo = as.numeric(plateau) * (1 - exp(-k_fixed * 24)),
+    row.names      = NULL
+  )
+}
+
+loco_chop <- bind_rows(
+  summarise_chop_fit(chop_model, "none (full fit)", nrow(chop)),
+  lapply(sort(unique(chop$Study_ID)), function(s) {
+    d <- chop %>% filter(Study_ID != s)
+    summarise_chop_fit(fit_chop_subset(d), s, nrow(d))
+  }) %>% bind_rows()
+)
+
+print(loco_chop)
+
+write.csv(loco_chop, "CHOP_LeaveOneStudyOut.csv", row.names = FALSE)
+
+# How far each held-out study moves the 24-month prediction, relative to
+# the full fit. NA means that sequence had no cohorts left to estimate it.
+
+full_24 <- loco_chop %>%
+  filter(Held_out_study == "none (full fit)") %>%
+  dplyr::select(Sequence, Full_24mo = Change_at_24mo)
+
+loco_chop_shift <- loco_chop %>%
+  filter(Held_out_study != "none (full fit)") %>%
+  left_join(full_24, by = "Sequence") %>%
+  mutate(Shift_24mo = Change_at_24mo - Full_24mo)
+
+print(loco_chop_shift)
+
+write.csv(loco_chop_shift, "CHOP_LeaveOneStudyOut_Shifts.csv", row.names = FALSE)
+
+p_loco <- ggplot(
+  loco_chop_shift %>% filter(!is.na(Change_at_24mo)),
+  aes(x = Held_out_study, y = Change_at_24mo, fill = Sequence)
+) +
+  geom_col(position = position_dodge(width = 0.8), width = 0.7) +
+  geom_hline(
+    data = full_24,
+    aes(yintercept = Full_24mo, color = Sequence),
+    linetype = "dashed", linewidth = 0.8, show.legend = FALSE
+  ) +
+  labs(
+    title    = "CHOP-INTEND: leave-one-study-out sensitivity",
+    subtitle = "Predicted 24-month change when each source study is withheld; dashed lines are the full fit",
+    x        = "Study withheld",
+    y        = "Predicted change at 24 months",
+    fill     = NULL
+  ) +
+  theme_minimal(base_size = 14) +
+  theme(axis.text.x = element_text(angle = 20, hjust = 1))
+
+print(p_loco)
+
+ggsave("Fig_CHOP_LeaveOneStudyOut.png", p_loco,
+       width = 10, height = 6, dpi = 300)
