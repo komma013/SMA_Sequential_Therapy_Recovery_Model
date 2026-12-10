@@ -1,8 +1,10 @@
 # HFMSE sequential therapy recovery model
 #
 # Fits an inverse-variance weighted asymptotic recovery model in which the
-# plateau depends on treatment sequence and on baseline score, then computes
-# 95% intervals by resampling the cohort rows and refitting.
+# plateau depends on treatment sequence and on baseline score, computes 95%
+# intervals by resampling cohorts and refitting, compares the model against
+# linear and quadratic baselines, and tests how much each source study
+# drives the result by leaving one study out at a time.
 #
 # Run from the repository directory. Reads HFMSE_Dataset.csv.
 #
@@ -433,7 +435,7 @@ p_right <- ggplot(right_all, aes(t, y)) +
 g_left  <- ggplotGrob(p_left)
 g_right <- ggplotGrob(p_right)
 
-out_file <- "ISEF_Fig3_Model_Schematic.png"
+out_file <- "Fig_HFMSE_Model_Schematic.png"
 png(out_file, width = 2200, height = 1100, res = 200)
 
 grid.newpage()
@@ -539,8 +541,8 @@ p_external <- ggplot() +
   ) +
 
   labs(
-    title    = "External Validation (Z>R): Patient Trajectories vs Model",
-    subtitle = "Solid = model prediction with 95% band; dashed = external patients",
+    title    = "External Comparison (Z>R): Patient Trajectories vs Model",
+    subtitle = "Solid = model prediction with 95% band; dashed = three patients from a published report",
     x        = "Months since treatment initiation",
     y        = "Change in HFMSE",
     color    = NULL,
@@ -567,7 +569,7 @@ p_external <- ggplot() +
 print(p_external)
 
 ggsave(
-  filename = "ISEF_Fig4_HFMSE_ExternalValidation_ZR.png",
+  filename = "Fig_HFMSE_ExternalValidation_ZR.png",
   plot     = p_external,
   width    = 8.5,
   height   = 6.8,
@@ -664,9 +666,123 @@ p_rmse <- ggplot(rmse_table, aes(x = Model, y = Weighted_RMSE, fill = Type)) +
 print(p_rmse)
 
 ggsave(
-  filename = "ISEF_Fig5_HFMSE_ModelComparison_RMSE.png",
+  filename = "Fig_HFMSE_ModelComparison_RMSE.png",
   plot     = p_rmse,
   width    = 12,
   height   = 6,
   dpi      = 300
 )
+
+
+# ---- 11. Leave-one-study-out sensitivity ------------------------------
+# Cohorts drawn from the same source study are not independent, so each
+# source study is held out in turn rather than each cohort row. The model
+# is refitted on the remaining studies using only the treatment sequences
+# that still have data. A sequence with no remaining cohorts is reported
+# as NA rather than silently estimated from nothing, which is the point of
+# the analysis: it shows which conclusions depend on a single study.
+
+fit_hfmse_subset <- function(d) {
+
+  present <- c("N>R", "Z>R")[c("N>R", "Z>R") %in% as.character(d$Sequence)]
+  if (length(present) == 0) return(NULL)
+
+  seq_terms <- c("N>R" = "A_N * A_N_R", "Z>R" = "A_Z * A_Z_R")[present]
+
+  form <- as.formula(sprintf(
+    "Change ~ (%s) * (1 - exp(-k * Time))",
+    paste(c(seq_terms, "b * Baseline"), collapse = " + ")
+  ))
+
+  start <- list()
+  if ("N>R" %in% present) start$A_N <- -3
+  if ("Z>R" %in% present) start$A_Z <-  5
+  start$b <- 0.02
+  start$k <- 0.15
+
+  fit <- try(
+    nlsLM(form, data = d, weights = w, start = start,
+          control = nls.lm.control(maxiter = 1000)),
+    silent = TRUE
+  )
+
+  if (inherits(fit, "try-error")) NULL else fit
+}
+
+summarise_hfmse_fit <- function(fit, label, n_rows, baseline = baseline_fixed) {
+
+  co <- if (is.null(fit)) numeric(0) else coef(fit)
+
+  get <- function(nm) if (nm %in% names(co)) unname(co[[nm]]) else NA_real_
+
+  A_N <- get("A_N")
+  A_Z <- get("A_Z")
+  b   <- get("b")
+  k   <- get("k")
+
+  change_24 <- function(A) (A + b * baseline) * (1 - exp(-k * 24))
+
+  data.frame(
+    Held_out_study = label,
+    n_cohorts      = n_rows,
+    Sequence       = c("N>R", "Z>R"),
+    Plateau_A      = c(A_N, A_Z),
+    b              = b,
+    k              = k,
+    Change_at_24mo = c(change_24(A_N), change_24(A_Z)),
+    row.names      = NULL
+  )
+}
+
+loco_hfmse <- bind_rows(
+  summarise_hfmse_fit(asym_model, "none (full fit)", nrow(hfmse)),
+  lapply(sort(unique(hfmse$Study_ID)), function(s) {
+    d <- hfmse %>% filter(Study_ID != s)
+    summarise_hfmse_fit(fit_hfmse_subset(d), s, nrow(d))
+  }) %>% bind_rows()
+)
+
+print(loco_hfmse)
+
+write.csv(loco_hfmse, "HFMSE_LeaveOneStudyOut.csv", row.names = FALSE)
+
+full_24_hfmse <- loco_hfmse %>%
+  filter(Held_out_study == "none (full fit)") %>%
+  dplyr::select(Sequence, Full_24mo = Change_at_24mo)
+
+loco_hfmse_shift <- loco_hfmse %>%
+  filter(Held_out_study != "none (full fit)") %>%
+  left_join(full_24_hfmse, by = "Sequence") %>%
+  mutate(Shift_24mo = Change_at_24mo - Full_24mo)
+
+print(loco_hfmse_shift)
+
+write.csv(loco_hfmse_shift, "HFMSE_LeaveOneStudyOut_Shifts.csv", row.names = FALSE)
+
+p_loco <- ggplot(
+  loco_hfmse_shift %>% filter(!is.na(Change_at_24mo)),
+  aes(x = Held_out_study, y = Change_at_24mo, fill = Sequence)
+) +
+  geom_col(position = position_dodge(width = 0.8), width = 0.7) +
+  geom_hline(
+    data = full_24_hfmse,
+    aes(yintercept = Full_24mo, color = Sequence),
+    linetype = "dashed", linewidth = 0.8, show.legend = FALSE
+  ) +
+  labs(
+    title    = "HFMSE: leave-one-study-out sensitivity",
+    subtitle = paste0(
+      "Predicted 24-month change at baseline ", round(baseline_fixed, 1),
+      " when each source study is withheld; dashed lines are the full fit"
+    ),
+    x    = "Study withheld",
+    y    = "Predicted change at 24 months",
+    fill = NULL
+  ) +
+  theme_minimal(base_size = 14) +
+  theme(axis.text.x = element_text(angle = 20, hjust = 1))
+
+print(p_loco)
+
+ggsave("Fig_HFMSE_LeaveOneStudyOut.png", p_loco,
+       width = 10, height = 6, dpi = 300)
